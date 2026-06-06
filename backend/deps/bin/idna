@@ -1,0 +1,7 @@
+#!/Users/tory/Documents/trae_projects/kimi-code/zw-006/backend/venv/bin/python3.9
+import sys
+from idna.cli import main
+if __name__ == '__main__':
+    if sys.argv[0].endswith('.exe'):
+        sys.argv[0] = sys.argv[0][:-4]
+    sys.exit(main())
