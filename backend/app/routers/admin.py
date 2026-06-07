@@ -103,7 +103,7 @@ def check_worker_order_conflict(worker_id: int, service_date: datetime, duration
 
     return False, ""
 
-def check_schedule_available(worker_id: int, service_date: datetime, duration_minutes: int, exclude_order_id: int, db: Session) -> tuple[bool, str]:
+def check_schedule_available(worker_id: int, service_date: datetime, duration_minutes: int, exclude_order_id: int, db: Session) -> tuple[bool, str, str]:
     service_day = service_date.date()
     service_start = service_date
     service_end = service_date + timedelta(minutes=duration_minutes)
@@ -114,7 +114,7 @@ def check_schedule_available(worker_id: int, service_date: datetime, duration_mi
     ).all()
 
     if not schedules:
-        return False, "该日期无排班记录"
+        return False, "no_schedule", "该日期无排班记录"
 
     matched_slot = None
     for s in schedules:
@@ -127,11 +127,11 @@ def check_schedule_available(worker_id: int, service_date: datetime, duration_mi
             break
 
     if not matched_slot:
-        return False, "该时间段无可用排班"
+        return False, "slot_unavailable", "该时间段无可用排班"
 
     has_conflict, conflict_reason = check_worker_order_conflict(worker_id, service_date, duration_minutes, exclude_order_id, db)
     if has_conflict:
-        return False, conflict_reason
+        return False, "order_conflict", conflict_reason
 
     active_count = db.query(Order).filter(
         Order.worker_id == worker_id,
@@ -141,8 +141,8 @@ def check_schedule_available(worker_id: int, service_date: datetime, duration_mi
     ).count()
 
     if active_count > 0:
-        return True, f"时间匹配：{matched_slot} 可服务（当日另有{active_count}单安排）"
-    return True, f"时间匹配：{matched_slot} 可服务（当日空闲）"
+        return True, "available", f"时间匹配：{matched_slot} 可服务（当日另有{active_count}单安排）"
+    return True, "available", f"时间匹配：{matched_slot} 可服务（当日空闲）"
 
 def check_skills_match(worker_skills: str, service_name: str, category_name: str) -> tuple[bool, str]:
     if not worker_skills:
@@ -190,16 +190,21 @@ def recommend_workers(oid: int, top_k: int = 3, db: Session = Depends(get_db), _
         WorkerProfile.status == "approved"
     ).all()
 
-    results = []
+    available_results = []
+    unavailable_results = []
     for user, profile in approved_workers:
         score = 0.0
         reasons = []
 
-        schedule_ok, schedule_reason = check_schedule_available(user.id, order.service_date, duration, order.id, db)
-        if not schedule_ok:
-            continue
-        score += 35
+        schedule_ok, schedule_status, schedule_reason = check_schedule_available(user.id, order.service_date, duration, order.id, db)
         reasons.append(schedule_reason)
+
+        if schedule_ok:
+            score += 35
+        elif schedule_status == "order_conflict":
+            score += 0
+        else:
+            score += 0
 
         skill_ok, skill_reason = check_skills_match(profile.skills, service.name if service else "", category.name if category else "")
         if skill_ok:
@@ -225,22 +230,33 @@ def recommend_workers(oid: int, top_k: int = 3, db: Session = Depends(get_db), _
         if profile.experience:
             reasons.append(f"经验：{profile.experience}年")
 
-        if score > 0:
-            results.append({
-                "worker_id": user.id,
-                "real_name": user.real_name or user.username,
-                "phone": user.phone or "",
-                "skills": profile.skills,
-                "service_area": profile.service_area,
-                "experience": profile.experience or 0,
-                "rating": profile.rating or 5.0,
-                "review_count": profile.review_count or 0,
-                "score": round(score, 2),
-                "match_reasons": reasons
-            })
+        base = {
+            "worker_id": user.id,
+            "real_name": user.real_name or user.username,
+            "phone": user.phone or "",
+            "skills": profile.skills,
+            "service_area": profile.service_area,
+            "experience": profile.experience or 0,
+            "rating": profile.rating or 5.0,
+            "review_count": profile.review_count or 0,
+            "score": round(score, 2),
+            "match_reasons": reasons,
+            "available": schedule_ok,
+            "schedule_status": schedule_status
+        }
 
-    results.sort(key=lambda x: x["score"], reverse=True)
-    return results[:max(1, min(top_k, 3))]
+        if schedule_ok:
+            available_results.append(base)
+        elif schedule_status == "order_conflict":
+            unavailable_results.append(base)
+
+    available_results.sort(key=lambda x: x["score"], reverse=True)
+    unavailable_results.sort(key=lambda x: x["score"], reverse=True)
+
+    max_available = max(1, min(top_k, 3))
+    result = available_results[:max_available]
+    result.extend(unavailable_results[:3])
+    return result
 
 @router.post("/categories", response_model=CategoryOut)
 def create_category(data: CategoryBase, db: Session = Depends(get_db), _=Depends(require_role("admin"))):

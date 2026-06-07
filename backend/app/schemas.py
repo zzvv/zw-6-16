@@ -141,3 +141,5 @@ class WorkerRecommendOut(BaseModel):
     review_count: int
     score: float
     match_reasons: List[str]
+    available: bool = True
+    schedule_status: str = "available"

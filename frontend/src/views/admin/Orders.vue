@@ -32,16 +32,12 @@
           <span style="margin-left: 6px; font-weight: 600;">系统推荐人选</span>
         </el-divider>
 
-        <el-empty v-if="!recommendLoading && recommendedWorkers.length === 0" description="暂无合适的推荐人选，请手动选择">
-          <template #image>
-            <el-empty description="暂无匹配的家政人员" />
-          </template>
-        </el-empty>
+        <el-empty v-if="!recommendLoading && availableWorkers.length === 0" description="暂无合适的推荐人选，请手动选择" />
 
         <div v-else class="recommend-list">
           <div
-            v-for="(worker, index) in recommendedWorkers"
-            :key="worker.worker_id"
+            v-for="(worker, index) in availableWorkers"
+            :key="'avail-' + worker.worker_id"
             class="recommend-card"
             :class="{ 'is-selected': workerId === worker.worker_id }"
             @click="workerId = worker.worker_id"
@@ -86,6 +82,59 @@
           </div>
         </div>
 
+        <template v-if="!recommendLoading && conflictedWorkers.length > 0">
+          <el-divider content-position="left">
+            <el-icon><CircleCloseFilled color="#f56c6c" /></el-icon>
+            <span style="margin-left: 6px; font-weight: 600; color: #f56c6c;">时间冲突（不可选）</span>
+            <el-tag type="danger" effect="plain" size="small" style="margin-left: 8px;">共 {{ conflictedWorkers.length }} 人</el-tag>
+          </el-divider>
+
+          <div class="recommend-list">
+            <div
+              v-for="worker in conflictedWorkers"
+              :key="'conflict-' + worker.worker_id"
+              class="recommend-card is-conflicted"
+            >
+              <div class="recommend-header">
+                <div class="recommend-badge rank-conflict">
+                  <el-icon><Clock /></el-icon>
+                  <span style="margin-left: 2px;">时间冲突</span>
+                </div>
+                <div class="worker-name">{{ worker.real_name }}</div>
+                <el-rate :model-value="worker.rating" disabled size="small" />
+                <el-tag type="danger" effect="dark" size="small">不可分配</el-tag>
+              </div>
+              <div class="recommend-body">
+                <div class="worker-info">
+                  <span><el-icon><Phone /></el-icon> {{ worker.phone || '暂无电话' }}</span>
+                  <span><el-icon><Trophy /></el-icon> {{ worker.experience }}年经验</span>
+                  <span><el-icon><ChatDotRound /></el-icon> {{ worker.review_count }}条评价</span>
+                </div>
+                <div class="worker-skills" v-if="worker.skills">
+                  <span class="label">技能：</span>
+                  <el-tag v-for="s in parseSkills(worker.skills)" :key="s" size="small" type="info" effect="plain" style="margin-right: 4px;">{{ s }}</el-tag>
+                </div>
+                <div class="worker-area" v-if="worker.service_area">
+                  <span class="label">服务区域：</span>{{ worker.service_area }}
+                </div>
+                <div class="match-reasons">
+                  <div v-for="(reason, ri) in worker.match_reasons" :key="ri" class="reason-item">
+                    <el-icon v-if="isConflictReason(reason)"><CircleCloseFilled color="#f56c6c" /></el-icon>
+                    <el-icon v-else-if="isPositiveReason(reason)"><CircleCheckFilled color="#67c23a" /></el-icon>
+                    <el-icon v-else><WarningFilled color="#e6a23c" /></el-icon>
+                    <span :class="{ 'reason-conflict': isConflictReason(reason) }">{{ reason }}</span>
+                  </div>
+                </div>
+              </div>
+              <div class="recommend-footer">
+                <el-button type="danger" size="small" disabled>
+                  <el-icon><CircleClose /></el-icon>时间冲突
+                </el-button>
+              </div>
+            </div>
+          </div>
+        </template>
+
         <el-divider content-position="left">
           <span style="font-weight: 600;">或 手动指定</span>
         </el-divider>
@@ -104,10 +153,10 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import request from '../../api/request'
 import { ElMessage } from 'element-plus'
-import { Star, Phone, Trophy, ChatDotRound, CircleCheckFilled, WarningFilled, Check } from '@element-plus/icons-vue'
+import { Star, Phone, Trophy, ChatDotRound, CircleCheckFilled, WarningFilled, Check, CircleCloseFilled, CircleClose, Clock } from '@element-plus/icons-vue'
 
 const orders = ref([])
 const workers = ref([])
@@ -116,6 +165,9 @@ const currentOrder = ref(null)
 const workerId = ref(null)
 const recommendLoading = ref(false)
 const recommendedWorkers = ref([])
+
+const availableWorkers = computed(() => recommendedWorkers.value.filter(w => w.available))
+const conflictedWorkers = computed(() => recommendedWorkers.value.filter(w => !w.available))
 
 onMounted(async () => {
   orders.value = await request.get('/admin/orders')
@@ -143,8 +195,12 @@ function parseSkills(skills) {
 }
 
 function isPositiveReason(reason) {
-  const negativeKeywords = ['不匹配', '无', '未', '不在']
+  const negativeKeywords = ['不匹配', '无', '未', '不在', '冲突']
   return !negativeKeywords.some(k => reason.includes(k))
+}
+
+function isConflictReason(reason) {
+  return reason.includes('冲突')
 }
 
 function getScoreColor(score) {
@@ -162,8 +218,9 @@ async function openAssign(row) {
   recommendLoading.value = true
   try {
     recommendedWorkers.value = await request.get(`/admin/orders/${row.id}/recommend-workers?top_k=3`)
-    if (recommendedWorkers.value.length > 0) {
-      workerId.value = recommendedWorkers.value[0].worker_id
+    const firstAvailable = recommendedWorkers.value.find(w => w.available)
+    if (firstAvailable) {
+      workerId.value = firstAvailable.worker_id
     }
   } catch (e) {
     console.error(e)
@@ -173,6 +230,11 @@ async function openAssign(row) {
 }
 
 async function quickAssign(wid) {
+  const worker = recommendedWorkers.value.find(w => w.worker_id === wid)
+  if (!worker || !worker.available) {
+    ElMessage.warning('该家政人员时间冲突，无法分配')
+    return
+  }
   workerId.value = wid
   await submitAssign()
 }
@@ -180,6 +242,11 @@ async function quickAssign(wid) {
 async function submitAssign() {
   if (!workerId.value) {
     ElMessage.warning('请先选择家政人员')
+    return
+  }
+  const worker = recommendedWorkers.value.find(w => w.worker_id === workerId.value)
+  if (worker && !worker.available) {
+    ElMessage.warning('该家政人员时间冲突，请重新选择')
     return
   }
   await request.post('/admin/orders/' + currentOrder.value.id + '/assign?worker_id=' + workerId.value)
@@ -213,6 +280,16 @@ async function submitAssign() {
   background: #ecf5ff;
   box-shadow: 0 2px 12px rgba(64, 158, 255, 0.15);
 }
+.recommend-card.is-conflicted {
+  cursor: not-allowed;
+  background: #fef0f0;
+  border-color: #fbc4c4;
+  opacity: 0.9;
+}
+.recommend-card.is-conflicted:hover {
+  border-color: #f56c6c;
+  box-shadow: 0 2px 8px rgba(245, 108, 108, 0.15);
+}
 .recommend-header {
   display: flex;
   align-items: center;
@@ -226,6 +303,8 @@ async function submitAssign() {
   font-size: 12px;
   font-weight: 600;
   color: #fff;
+  display: inline-flex;
+  align-items: center;
 }
 .recommend-badge.rank-1 {
   background: linear-gradient(135deg, #ff6b6b, #ee5a24);
@@ -235,6 +314,9 @@ async function submitAssign() {
 }
 .recommend-badge.rank-3 {
   background: linear-gradient(135deg, #909399, #606266);
+}
+.recommend-badge.rank-conflict {
+  background: linear-gradient(135deg, #f56c6c, #c0392b);
 }
 .worker-name {
   font-size: 16px;
@@ -286,6 +368,10 @@ async function submitAssign() {
   gap: 4px;
   font-size: 12px;
   color: #606266;
+}
+.reason-item .reason-conflict {
+  color: #f56c6c;
+  font-weight: 600;
 }
 .recommend-footer {
   padding-top: 10px;
