@@ -66,12 +66,44 @@ def assign_order(oid: int, worker_id: int, db: Session = Depends(get_db), _=Depe
     order = db.query(Order).filter(Order.id == oid).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    service = db.query(Service).filter(Service.id == order.service_id).first()
+    duration = service.duration if service else 60
+    has_conflict, conflict_reason = check_worker_order_conflict(worker_id, order.service_date, duration, oid, db)
+    if has_conflict:
+        raise HTTPException(status_code=400, detail=conflict_reason)
     order.worker_id = worker_id
     order.status = "assigned"
     db.commit()
     return {"message": "Assigned"}
 
-def check_schedule_available(worker_id: int, service_date: datetime, duration_minutes: int, db: Session) -> tuple[bool, str]:
+def check_worker_order_conflict(worker_id: int, service_date: datetime, duration_minutes: int, exclude_order_id: int, db: Session) -> tuple[bool, str]:
+    service_day = service_date.date()
+    service_start = service_date
+    service_end = service_date + timedelta(minutes=duration_minutes)
+
+    active_statuses = ["assigned", "accepted", "in_service"]
+    active_orders = db.query(Order).filter(
+        Order.worker_id == worker_id,
+        Order.id != exclude_order_id,
+        Order.status.in_(active_statuses)
+    ).all()
+
+    for o in active_orders:
+        if o.service_date.date() != service_day:
+            continue
+        svc = db.query(Service).filter(Service.id == o.service_id).first()
+        o_duration = svc.duration if svc else 60
+        o_start = o.service_date
+        o_end = o.service_date + timedelta(minutes=o_duration)
+        if service_start < o_end and o_start < service_end:
+            fmt = "%H:%M"
+            conflict_info = f"订单{o.order_no}({o_start.strftime(fmt)}-{o_end.strftime(fmt)})"
+            status_label = {"assigned": "已分配", "accepted": "已接受", "in_service": "服务中"}.get(o.status, o.status)
+            return True, f"时间冲突：与{status_label}{conflict_info}重叠"
+
+    return False, ""
+
+def check_schedule_available(worker_id: int, service_date: datetime, duration_minutes: int, exclude_order_id: int, db: Session) -> tuple[bool, str]:
     service_day = service_date.date()
     service_start = service_date
     service_end = service_date + timedelta(minutes=duration_minutes)
@@ -84,15 +116,33 @@ def check_schedule_available(worker_id: int, service_date: datetime, duration_mi
     if not schedules:
         return False, "该日期无排班记录"
 
+    matched_slot = None
     for s in schedules:
         if not s.is_available:
             continue
         work_start = datetime.combine(service_day, datetime.strptime(s.start_time, "%H:%M").time())
         work_end = datetime.combine(service_day, datetime.strptime(s.end_time, "%H:%M").time())
         if service_start >= work_start and service_end <= work_end:
-            return True, f"时间匹配：{s.start_time}-{s.end_time} 可服务"
+            matched_slot = f"{s.start_time}-{s.end_time}"
+            break
 
-    return False, "该时间段无可用排班"
+    if not matched_slot:
+        return False, "该时间段无可用排班"
+
+    has_conflict, conflict_reason = check_worker_order_conflict(worker_id, service_date, duration_minutes, exclude_order_id, db)
+    if has_conflict:
+        return False, conflict_reason
+
+    active_count = db.query(Order).filter(
+        Order.worker_id == worker_id,
+        Order.id != exclude_order_id,
+        Order.status.in_(["assigned", "accepted", "in_service"]),
+        func.date(Order.service_date) == service_day
+    ).count()
+
+    if active_count > 0:
+        return True, f"时间匹配：{matched_slot} 可服务（当日另有{active_count}单安排）"
+    return True, f"时间匹配：{matched_slot} 可服务（当日空闲）"
 
 def check_skills_match(worker_skills: str, service_name: str, category_name: str) -> tuple[bool, str]:
     if not worker_skills:
@@ -145,7 +195,7 @@ def recommend_workers(oid: int, top_k: int = 3, db: Session = Depends(get_db), _
         score = 0.0
         reasons = []
 
-        schedule_ok, schedule_reason = check_schedule_available(user.id, order.service_date, duration, db)
+        schedule_ok, schedule_reason = check_schedule_available(user.id, order.service_date, duration, order.id, db)
         if not schedule_ok:
             continue
         score += 35
