@@ -108,6 +108,10 @@ def check_schedule_available(worker_id: int, service_date: datetime, duration_mi
     service_start = service_date
     service_end = service_date + timedelta(minutes=duration_minutes)
 
+    has_conflict, conflict_reason = check_worker_order_conflict(worker_id, service_date, duration_minutes, exclude_order_id, db)
+    if has_conflict:
+        return False, "order_conflict", conflict_reason
+
     schedules = db.query(WorkerSchedule).filter(
         WorkerSchedule.worker_id == worker_id,
         func.date(WorkerSchedule.work_date) == service_day
@@ -128,10 +132,6 @@ def check_schedule_available(worker_id: int, service_date: datetime, duration_mi
 
     if not matched_slot:
         return False, "slot_unavailable", "该时间段无可用排班"
-
-    has_conflict, conflict_reason = check_worker_order_conflict(worker_id, service_date, duration_minutes, exclude_order_id, db)
-    if has_conflict:
-        return False, "order_conflict", conflict_reason
 
     active_count = db.query(Order).filter(
         Order.worker_id == worker_id,
