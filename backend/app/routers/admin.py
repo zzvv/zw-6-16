@@ -6,7 +6,7 @@ from typing import List
 from app.core.database import get_db
 from app.dependencies import require_role
 from app.models import User, WorkerProfile, ServiceCategory, Service, Order, WorkerSchedule
-from app.schemas import CategoryBase, CategoryOut, ServiceBase, ServiceOut, StatsOut
+from app.schemas import CategoryBase, CategoryOut, ServiceBase, ServiceOut, StatsOut, WorkerRecommendOut
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
 
@@ -70,6 +70,127 @@ def assign_order(oid: int, worker_id: int, db: Session = Depends(get_db), _=Depe
     order.status = "assigned"
     db.commit()
     return {"message": "Assigned"}
+
+def check_schedule_available(worker_id: int, service_date: datetime, duration_minutes: int, db: Session) -> tuple[bool, str]:
+    service_day = service_date.date()
+    service_start = service_date
+    service_end = service_date + timedelta(minutes=duration_minutes)
+
+    schedules = db.query(WorkerSchedule).filter(
+        WorkerSchedule.worker_id == worker_id,
+        func.date(WorkerSchedule.work_date) == service_day
+    ).all()
+
+    if not schedules:
+        return False, "该日期无排班记录"
+
+    for s in schedules:
+        if not s.is_available:
+            continue
+        work_start = datetime.combine(service_day, datetime.strptime(s.start_time, "%H:%M").time())
+        work_end = datetime.combine(service_day, datetime.strptime(s.end_time, "%H:%M").time())
+        if service_start >= work_start and service_end <= work_end:
+            return True, f"时间匹配：{s.start_time}-{s.end_time} 可服务"
+
+    return False, "该时间段无可用排班"
+
+def check_skills_match(worker_skills: str, service_name: str, category_name: str) -> tuple[bool, str]:
+    if not worker_skills:
+        return False, "暂无技能记录"
+    skills_lower = worker_skills.lower()
+    service_lower = service_name.lower()
+    category_lower = category_name.lower() if category_name else ""
+    if service_lower in skills_lower or category_lower in skills_lower:
+        return True, f"技能匹配：具备{service_name}相关技能"
+    return False, f"技能不匹配：未记录{service_name}相关技能"
+
+def check_area_match(worker_area: str, order_address: str) -> tuple[bool, float, str]:
+    if not worker_area:
+        return False, 0.0, "未设置服务区域"
+    if not order_address:
+        return True, 0.5, "订单地址不明确，默认部分匹配"
+    worker_parts = [p.strip() for p in worker_area.replace(",", "，").split("，") if p.strip()]
+    address = order_address
+    match_count = 0
+    matched_areas = []
+    for part in worker_parts:
+        if part and part in address:
+            match_count += 1
+            matched_areas.append(part)
+    if match_count > 0:
+        score = min(1.0, match_count / max(1, len(worker_parts)))
+        return True, score, f"区域匹配：服务范围覆盖{'、'.join(matched_areas)}"
+    return False, 0.0, "区域不匹配：不在服务范围内"
+
+@router.get("/orders/{oid}/recommend-workers", response_model=List[WorkerRecommendOut])
+def recommend_workers(oid: int, top_k: int = 3, db: Session = Depends(get_db), _=Depends(require_role("admin"))):
+    order = db.query(Order).filter(Order.id == oid).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    service = db.query(Service).filter(Service.id == order.service_id).first()
+    category = db.query(ServiceCategory).filter(ServiceCategory.id == service.category_id).first() if service else None
+    duration = service.duration if service else 60
+
+    approved_workers = db.query(User, WorkerProfile).join(
+        WorkerProfile, User.id == WorkerProfile.user_id
+    ).filter(
+        User.role == "worker",
+        User.is_active == True,
+        WorkerProfile.status == "approved"
+    ).all()
+
+    results = []
+    for user, profile in approved_workers:
+        score = 0.0
+        reasons = []
+
+        schedule_ok, schedule_reason = check_schedule_available(user.id, order.service_date, duration, db)
+        if not schedule_ok:
+            continue
+        score += 35
+        reasons.append(schedule_reason)
+
+        skill_ok, skill_reason = check_skills_match(profile.skills, service.name if service else "", category.name if category else "")
+        if skill_ok:
+            score += 30
+            reasons.append(skill_reason)
+        else:
+            reasons.append(skill_reason)
+
+        area_ok, area_score, area_reason = check_area_match(profile.service_area, order.address)
+        if area_ok:
+            score += 20 * area_score
+            reasons.append(area_reason)
+        else:
+            reasons.append(area_reason)
+
+        rating = float(profile.rating or 5.0)
+        rating_score = (rating / 5.0) * 10
+        score += rating_score
+        reasons.append(f"评分：{rating}分")
+
+        exp_score = min(5.0, profile.experience * 0.5 if profile.experience else 0)
+        score += exp_score
+        if profile.experience:
+            reasons.append(f"经验：{profile.experience}年")
+
+        if score > 0:
+            results.append({
+                "worker_id": user.id,
+                "real_name": user.real_name or user.username,
+                "phone": user.phone or "",
+                "skills": profile.skills,
+                "service_area": profile.service_area,
+                "experience": profile.experience or 0,
+                "rating": profile.rating or 5.0,
+                "review_count": profile.review_count or 0,
+                "score": round(score, 2),
+                "match_reasons": reasons
+            })
+
+    results.sort(key=lambda x: x["score"], reverse=True)
+    return results[:max(1, min(top_k, 3))]
 
 @router.post("/categories", response_model=CategoryOut)
 def create_category(data: CategoryBase, db: Session = Depends(get_db), _=Depends(require_role("admin"))):

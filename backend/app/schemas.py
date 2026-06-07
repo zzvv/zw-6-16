@@ -129,3 +129,15 @@ class StatsOut(BaseModel):
     today_orders: int
     pending_orders: int
     completed_orders: int
+
+class WorkerRecommendOut(BaseModel):
+    worker_id: int
+    real_name: str
+    phone: str
+    skills: Optional[str] = None
+    service_area: Optional[str] = None
+    experience: int
+    rating: Decimal
+    review_count: int
+    score: float
+    match_reasons: List[str]
